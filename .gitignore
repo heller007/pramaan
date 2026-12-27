@@ -1,0 +1,14 @@
+# NOTE: cache/ is deliberately NOT ignored. The committed cache is what lets
+# `eval.py --from-cache` reproduce every table with no GPU and no model access.
+
+__pycache__/
+*.pyc
+.venv/
+
+# Regenerated deterministically by `make corpus` from the seeds in manifest.json
+data/corpus/images/
+data/smoke/
+
+# Mock-run artefacts are never reported
+results/raw_rows_MOCK.json
+results/report_MOCK.txt

@@ -1,0 +1,15 @@
+# Reproducing the tables needs only this:
+pillow>=10.0
+
+# Live inference additionally needs (versions per the Patram 1.5 model card):
+#   torch==2.10.0
+#   torchvision
+#   transformers==4.57.6
+#   accelerate
+#   einops
+#   huggingface_hub
+# and, for --load-in-8bit:
+#   bitsandbytes
+#
+# Install those separately so that `eval.py --from-cache` stays runnable on a
+# machine with no GPU and no access to the gated weights.
