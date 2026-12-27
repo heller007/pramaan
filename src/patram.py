@@ -210,6 +210,71 @@ class Patram:
                 raise
         print("[patram] ready")
 
+    # ------------------------------------------------------------- dtype fixes
+    # Integer tensors that must STAY integer; everything else that is floating
+    # point gets matched to the model's compute dtype.
+    _INT_KEYS = {"input_ids", "attention_mask", "token_type_ids", "position_ids",
+                 "labels", "image_input_idx", "image_token_indices"}
+
+    def _compute_dtype(self):
+        import torch
+        # with bitsandbytes the params are uint8/int8; the compute dtype is what
+        # we actually need to feed activations in as.
+        qc = getattr(getattr(self._model, "config", None), "quantization_config", None)
+        cd = getattr(qc, "bnb_4bit_compute_dtype", None)
+        if isinstance(cd, torch.dtype):
+            return cd
+        for p in self._model.parameters():
+            if p.is_floating_point():
+                return p.dtype
+        return torch.float16
+
+    def _coerce_dtypes(self, inputs):
+        """Stop uint8 tensors reaching LayerNorm.
+
+        Symptom this prevents:
+            NotImplementedError: "LayerNormKernelImpl" not implemented for 'Byte'
+
+        Two causes, both handled: the image processor handing back raw uint8
+        pixels (rescale + normalise them ourselves, using the processor's own
+        mean/std), or a float dtype mismatch between activations and weights.
+        """
+        import torch
+        target = self._compute_dtype()
+        ip = getattr(self._processor, "image_processor", None)
+
+        for k in list(inputs.keys()):
+            v = inputs[k]
+            if not torch.is_tensor(v) or k in self._INT_KEYS:
+                continue
+
+            if v.dtype == torch.uint8:
+                x = v.to(torch.float32)
+                if x.numel() and float(x.max()) > 1.5:      # raw 0-255 pixels
+                    x = x / 255.0
+                    mean = getattr(ip, "image_mean", None)
+                    std = getattr(ip, "image_std", None)
+                    if mean and std and x.ndim >= 3 and x.shape[-3] == len(mean):
+                        shape = [1] * x.ndim
+                        shape[-3] = len(mean)
+                        x = (x - torch.tensor(mean).view(shape)) / \
+                            torch.tensor(std).view(shape)
+                        note = "rescaled /255 and normalised"
+                    else:
+                        note = "rescaled /255 (could not match mean/std layout)"
+                else:
+                    note = "cast from uint8"
+                if not getattr(self, "_warned_uint8", False):
+                    print(f"[patram] {k}: uint8 from the processor — {note}. "
+                          f"Run diagnose_inputs.py if outputs look wrong.")
+                    self._warned_uint8 = True
+                inputs[k] = x.to(target)
+
+            elif v.is_floating_point() and v.dtype != target:
+                inputs[k] = v.to(target)
+
+        return inputs
+
     # ------------------------------------------------------------------ asking
     def ask(self, prompt: str, images: list[Image.Image] | None = None,
             max_new_tokens: int = 1024) -> str:
@@ -232,7 +297,9 @@ class Patram:
             [{"role": "user", "content": content}], tokenize=False, add_generation_prompt=True
         )
         kwargs = {"images": images} if images else {}
-        inputs = self._processor(text=text, return_tensors="pt", **kwargs).to(self._model.device)
+        inputs = self._processor(text=text, return_tensors="pt", **kwargs)
+        inputs = self._coerce_dtypes(inputs)
+        inputs = inputs.to(self._model.device)
         n_in = inputs["input_ids"].shape[1]
 
         t0 = time.time()
