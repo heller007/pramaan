@@ -72,7 +72,7 @@ attach it and set `PATRAM_MODEL=/kaggle/input/<your-dataset>/Patram1.5-7B`.
 cell 1   GPU + internet check          ← fix problems here, not later
 cell 2   pip install                   ← RESTART SESSION if transformers upgraded
 cell 3   token + paths
-cell 4   git clone  ← edit GITHUB_URL
+cell 4   git clone  ← already points at heller007/pramaan
 cell 5   corpus + mock run             ← proves the harness, no GPU needed
 cell 6   first model load (download)   ← 5-15 min
 cell 7   smoke run, 8 pages
