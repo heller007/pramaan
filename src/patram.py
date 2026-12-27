@@ -131,6 +131,59 @@ def recommend_load() -> dict:
     return {"mode": "4bit", "dtype": dtype, "why": "small GPU; 4-bit is the only fit"}
 
 
+def _gpu_budget(headroom_gib: float = 1.5) -> dict:
+    """Per-GPU memory ceiling for accelerate, leaving room for activations."""
+    return {g["index"]: f"{max(1, int(g['total_gib'] - headroom_gib))}GiB"
+            for g in describe_gpus()}
+
+
+def _ensure_no_split_modules(token: str | None) -> list[str] | None:
+    """Let `device_map="auto"` work on a remote-code model that forgot to
+    declare `_no_split_modules`.
+
+    accelerate refuses to shard unless the class names the blocks that must
+    stay on one device ("... does not support device_map='auto'"). Patram ships
+    its modelling code in the repo, so we fetch the class and, if the attribute
+    is missing, fill it with the transformer-block classes found in its module.
+    A block split across two GPUs would break the residual stream, so this is
+    about correctness, not just convenience.
+    """
+    import inspect
+    import sys
+
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+    try:
+        cls = get_class_from_dynamic_module(
+            "modeling_patram15.Patram15ForConditionalGeneration", MODEL_ID, token=token
+        )
+    except Exception as e:                       # noqa: BLE001 - diagnostic only
+        print(f"[patram] could not introspect the remote class ({type(e).__name__}); "
+              f"letting transformers try on its own")
+        return None
+
+    existing = getattr(cls, "_no_split_modules", None)
+    if existing:
+        return list(existing)
+
+    mod = sys.modules.get(cls.__module__)
+    names = []
+    if mod is not None:
+        import torch.nn as nn
+        for name, obj in vars(mod).items():
+            if (inspect.isclass(obj) and issubclass(obj, nn.Module)
+                    and any(k in name for k in ("DecoderLayer", "EncoderLayer",
+                                                "Block", "Layer"))
+                    and "Norm" not in name and "Embed" not in name):
+                names.append(name)
+    if not names:
+        print("[patram] no transformer-block classes found; sharding may fail")
+        return None
+    cls._no_split_modules = names
+    print(f"[patram] declared _no_split_modules = {names}")
+    return names
+
+
 class Patram:
     """Lazy-loading wrapper. In from_cache mode the model is never touched."""
 
@@ -169,6 +222,9 @@ class Patram:
                   f"(sm{g['capability']}, bf16={'yes' if g['bf16'] else 'NO'})")
         print(f"[patram] plan: {mode} / {dtype_name} — {rec['why']}")
 
+        if mode in ("shard", "4bit", "8bit"):
+            _ensure_no_split_modules(token)
+
         self._processor = AutoProcessor.from_pretrained(
             MODEL_ID, trust_remote_code=True, token=token
         )
@@ -188,6 +244,9 @@ class Patram:
             kw["device_map"] = "auto"
         elif mode == "shard":
             kw["device_map"] = "auto"
+            # Pin the budget to real VRAM. Without this, accelerate silently
+            # offloads the overflow to CPU (or disk) and inference crawls.
+            kw["max_memory"] = _gpu_budget()
         elif mode == "cpu":
             kw["device_map"] = "cpu"
         else:
@@ -202,12 +261,21 @@ class Patram:
                       f"[patram] retrying sharded across all GPUs in {dtype_name} ...")
                 kw.pop("quantization_config", None)
                 kw["device_map"] = "auto"
-                kw["max_memory"] = {g["index"]: f"{int(g['total_gib']) - 1}GiB"
-                                    for g in describe_gpus()}
+                kw["max_memory"] = _gpu_budget()
                 self._model = AutoModelForImageTextToText.from_pretrained(
                     MODEL_ID, **kw).eval()
             else:
                 raise
+
+        dm = getattr(self._model, "hf_device_map", None)
+        if dm:
+            where: dict = {}
+            for dev in dm.values():
+                where[str(dev)] = where.get(str(dev), 0) + 1
+            print(f"[patram] shards: {where}")
+            if any(d in ("cpu", "disk") for d in where):
+                print("[patram] WARNING: part of the model is on CPU/disk — "
+                      "inference will be very slow. Try --mode 4bit instead.")
         print("[patram] ready")
 
     # ------------------------------------------------------------- dtype fixes
@@ -275,6 +343,14 @@ class Patram:
 
         return inputs
 
+    def _input_device(self):
+        """Where inputs must land. On a sharded model `model.device` can point
+        at the wrong shard; the input embedding is the authoritative answer."""
+        try:
+            return self._model.get_input_embeddings().weight.device
+        except Exception:                        # noqa: BLE001
+            return self._model.device
+
     # ------------------------------------------------------------------ asking
     def ask(self, prompt: str, images: list[Image.Image] | None = None,
             max_new_tokens: int = 1024) -> str:
@@ -299,7 +375,7 @@ class Patram:
         kwargs = {"images": images} if images else {}
         inputs = self._processor(text=text, return_tensors="pt", **kwargs)
         inputs = self._coerce_dtypes(inputs)
-        inputs = inputs.to(self._model.device)
+        inputs = inputs.to(self._input_device())
         n_in = inputs["input_ids"].shape[1]
 
         t0 = time.time()
